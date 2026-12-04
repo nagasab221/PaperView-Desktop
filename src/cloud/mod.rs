@@ -196,13 +196,26 @@ fn join_display(a: &str, b: &str) -> String {
     }
 }
 
-/// `~` and `~/…` mean the home folder.
+/// `~` and `~/…` (or `~\…` on Windows) mean the home folder.
 pub fn expand_home(s: &str) -> PathBuf {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    // Windows has no HOME (unless a Unix toolset set one): USERPROFILE is it.
+    let home = || {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                cfg!(windows)
+                    .then(|| std::env::var_os("USERPROFILE"))
+                    .flatten()
+            })
+            .map(PathBuf::from)
+    };
     if s == "~" {
         return home().unwrap_or_default();
     }
-    if let Some(rest) = s.strip_prefix("~/") {
+    let rest = s
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| s.strip_prefix("~\\")).flatten());
+    if let Some(rest) = rest {
         if let Some(h) = home() {
             return h.join(rest);
         }

@@ -364,7 +364,7 @@ impl Document {
             PdfPoints::new(y_pdf),
             PdfPoints::new(tol_y),
         ) {
-            return Ok(Some(c.index() as i32));
+            return Ok(Some(walk_right(&chars, c.index() as i32, x_pdf)));
         }
         if snap_vertical {
             let count = chars.len() as i32;
@@ -520,4 +520,50 @@ impl Document {
         }
         Ok(hits)
     }
+}
+
+/// PDFium picks the character whose tight box is nearest the point. Past the
+/// end of a line that can be a tall letter rather than a low final "." or
+/// ",", so a selection dragged to the line's end would stop one short. Step
+/// right along the same line while the point is past the next character's
+/// left edge. Only characters that really sit further right count, so
+/// right-to-left lines (Arabic, Hebrew) stay as PDFium found them.
+fn walk_right(chars: &PdfPageTextChars, mut idx: i32, x_pdf: f32) -> i32 {
+    // PDFium's generated line breaks have boxes too: never end a hit on one
+    // (the copied text would end in a stray CR).
+    let is_break = |i: i32| {
+        chars
+            .get(i as _)
+            .ok()
+            .and_then(|c| c.unicode_char())
+            .is_some_and(|ch| matches!(ch, '\r' | '\n'))
+    };
+    while idx > 0 && is_break(idx) {
+        idx -= 1;
+    }
+    let Some(line) = chars.get(idx as _).ok().and_then(|c| c.loose_bounds().ok()) else {
+        return idx;
+    };
+    let mut left = line.left().value;
+    let count = chars.len() as i32;
+    while idx + 1 < count {
+        let Some(b) = chars
+            .get((idx + 1) as _)
+            .ok()
+            .and_then(|c| c.loose_bounds().ok())
+        else {
+            break;
+        };
+        let same_line = b.bottom().value < line.top().value && b.top().value > line.bottom().value;
+        let further_right = b.left().value > left;
+        let has_width = b.right().value > b.left().value;
+        if is_break(idx + 1)
+            || !(same_line && further_right && has_width && x_pdf >= b.left().value)
+        {
+            break;
+        }
+        idx += 1;
+        left = b.left().value;
+    }
+    idx
 }

@@ -126,6 +126,11 @@ impl ViewerApp {
 
         // ── System ───────────────────────────────────────────────────────────
         w::section_heading(ui, "System", |_| {});
+        // Windows: the choice is made in Settings, outside PaperView — look
+        // again whenever the window comes back to the front.
+        if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true)))) {
+            self.default_status = None;
+        }
         let is_default = *self
             .default_status
             .get_or_insert_with(crate::assoc::is_default);

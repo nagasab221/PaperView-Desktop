@@ -565,6 +565,11 @@ pub struct ViewerApp {
     /// When the pointer last moved: the full-screen controls show for a
     /// moment after.
     immersive_stir: Option<Instant>,
+    /// Windows: the window was maximized when full screen began (winit keeps
+    /// a maximized window at work-area size, so it is restored first).
+    immersive_was_max: bool,
+    /// Windows: maximized last frame (see `fix_restored_size`).
+    was_maximized: bool,
     /// The first-launch "make PaperView the default?" question was answered.
     default_asked: bool,
     /// Whether PaperView is the default PDF app, checked when Settings opens.
@@ -592,6 +597,7 @@ pub struct ViewerApp {
     /// Wayland drag and drop, once joined (first frame).
     #[cfg(target_os = "linux")]
     dnd: Option<wl_dnd::Dnd>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     dnd_tried: bool,
     /// The tab out on a Wayland drag right now: (path, page).
     dnd_tab: Option<(PathBuf, usize)>,
@@ -601,6 +607,7 @@ pub struct ViewerApp {
     /// Next frame: tell egui the button came up (see `drag_settled`).
     release_pointer: bool,
     /// Our tab came back down on our own window, at this height.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     own_drop: Option<f32>,
     /// Files dropped through Wayland drag and drop, for egui's next frame.
     pending_files: Vec<PathBuf>,
@@ -722,6 +729,8 @@ impl ViewerApp {
             book_page_field: String::new(),
             immersive: false,
             immersive_stir: None,
+            immersive_was_max: false,
+            was_maximized: false,
             default_asked: false,
             default_status: None,
             ui_scale: 1.0,
@@ -1297,7 +1306,9 @@ impl ViewerApp {
             self.offers.push(offer);
         }
         if !self.offers.is_empty() {
-            let over_me = !self.tab_loose && ctx.input(|i| i.pointer.hover_pos().is_some());
+            let over_me = !self.tab_loose
+                && handoff::pointer_over(self.hwnd)
+                    .unwrap_or_else(|| ctx.input(|i| i.pointer.hover_pos().is_some()));
             let mut keep = Vec::new();
             for offer in std::mem::take(&mut self.offers) {
                 if over_me {
@@ -1438,6 +1449,46 @@ impl ViewerApp {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = ctx;
+    }
+
+    /// Windows: a session that ended maximized is reopened at the maximized
+    /// size, which Windows then takes as the normal size — so "Restore down"
+    /// (or dragging the title bar) leaves a screen-sized window. When the
+    /// window leaves maximized and is still about as big as the monitor, give
+    /// it the default size, centred.
+    fn fix_restored_size(&mut self, ctx: &egui::Context) {
+        let (maximized, fullscreen, inner, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.maximized == Some(true),
+                v.fullscreen == Some(true),
+                v.inner_rect,
+                v.monitor_size,
+            )
+        });
+        let left_maximized = std::mem::replace(&mut self.was_maximized, maximized) && !maximized;
+        if !left_maximized || fullscreen || self.immersive {
+            return;
+        }
+        let (Some(inner), Some(monitor)) = (inner, monitor) else {
+            return;
+        };
+        if inner.width() < monitor.x * 0.9 || inner.height() < monitor.y * 0.85 {
+            return;
+        }
+        let size = egui::vec2(1100.0, 800.0).min(monitor * 0.9);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // Centred only after our own Restore button or a double-click; after
+        // a title-bar drag the window stays where it was dropped.
+        let by_hand = ctx.data_mut(|d| {
+            d.remove_temp::<bool>(egui::Id::new(chrome::RESTORE_BY_HAND))
+                .unwrap_or(false)
+        });
+        if by_hand {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                ((monitor - size) * 0.5).to_pos2(),
+            ));
+        }
     }
 
     /// Opens a tab another window handed over, at its page, and comes forward.
@@ -2107,7 +2158,10 @@ impl ViewerApp {
         }
 
         if resp.drag_started() {
-            if let Some(p) = pos {
+            // Anchor where the button went down, not where egui noticed the
+            // drag: a quick pull would otherwise lose the first characters.
+            let origin = ui.input(|i| i.pointer.press_origin()).filter(|o| content.contains(*o));
+            if let Some(p) = origin.or(pos) {
                 match self.hit_test(pages, p, true) {
                     Some(hit) => {
                         self.set_selection(Some((hit, hit)));
@@ -2116,8 +2170,12 @@ impl ViewerApp {
                     None => self.set_selection(None),
                 }
             }
-        } else if resp.dragged() && self.selecting {
-            if let Some(p) = pos {
+        }
+        if (resp.dragged() || resp.drag_stopped()) && self.selecting {
+            // The release frame counts too: a quick flick can move and let go
+            // in one frame, and its final position is where the user stopped
+            // (possibly outside the pages, hence the latest pointer position).
+            if let Some(p) = pos.or_else(|| ui.input(|i| i.pointer.latest_pos())) {
                 if let Some(hit) = self.hit_test(pages, p, false) {
                     if let Some((anchor, head)) = self.selection {
                         if head != hit {
@@ -3266,6 +3324,9 @@ impl eframe::App for ViewerApp {
             ctx.request_repaint(); // ensure frame 2 runs immediately
         }
 
+        if cfg!(windows) {
+            self.fix_restored_size(&ctx);
+        }
         // Remember the Win32 window handle for parenting native dialogs.
         if self.hwnd == 0 {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
