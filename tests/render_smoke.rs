@@ -241,3 +241,83 @@ fn outline_and_links() {
     let none = doc.link_at(0, 400.0, 700.0).expect("link probe runs");
     assert!(none.is_none());
 }
+
+/// A one-page PDF with lines of 11 pt Helvetica, 14 pt apart, written by hand.
+fn lines_pdf(lines: &[&str]) -> std::path::PathBuf {
+    let mut content = String::from("BT /F1 11 Tf 60 780 Td 14 TL");
+    for l in lines {
+        content.push_str(&format!(" ({l}) Tj T*"));
+    }
+    content.push_str(" ET");
+    let objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{o}\nendobj\n", i + 1));
+    }
+    let xref = out.len();
+    out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1));
+    for o in offsets {
+        out.push_str(&format!("{o:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objs.len() + 1
+    ));
+    let path = std::env::temp_dir().join(format!("pv-lines-{}.pdf", std::process::id()));
+    std::fs::write(&path, out).unwrap();
+    path
+}
+
+/// Dragging past the end of a line selects through its last character, even
+/// a low one like "." that PDFium ranks behind the tall "g" before it.
+#[test]
+fn past_the_line_end_reaches_the_last_char() {
+    let _serial = serial();
+    let line = "Line 03: the quick brown fox jumps over the lazy dog.";
+    let path = lines_pdf(&[
+        "Line 01: the quick brown fox jumps over the lazy dog.",
+        "Line 02: the quick brown fox jumps over the lazy dog.",
+        line,
+        "Line 04: the quick brown fox jumps over the lazy dog.",
+    ]);
+    let doc = engine().open(&path, None).expect("lines pdf opens");
+    let n = doc.char_count(0).expect("count chars");
+    let all = doc.range_text(0, 0, n).unwrap();
+    let start = all.find(line).expect("line 3 text") as i32; // ASCII: bytes = chars
+    let count = line.len() as i32;
+    let r = doc.range_rects(0, start, count).expect("rects")[0];
+    // Right of the line, at mid-height: what a drag past the end sends
+    // (non-strict: whole-page tolerance, snapping on).
+    // Anywhere in the line's height: PDFium alone gets the upper part wrong.
+    for past in [2.0, 10.0, 40.0, 150.0] {
+        for frac in [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9] {
+            let idx = doc
+                .char_index_at(0, r.x + r.w + past, r.y + r.h * frac, 612.0, 792.0, true)
+                .expect("hit test runs")
+                .expect("a char");
+            assert_eq!(
+                idx,
+                start + count - 1,
+                "{past} pt past the end at {frac} of the height hit char {idx} {:?}",
+                doc.range_text(0, idx, 1).unwrap()
+            );
+        }
+    }
+    // A point over a letter still hits that letter: no walking from a real hit.
+    let z = doc
+        .char_index_at(0, r.x + r.w * 0.5, r.y + r.h * 0.5, 12.0, 10.0, false)
+        .expect("hit test runs")
+        .expect("a char");
+    assert!(z > start && z < start + count - 1, "mid-line hit {z}");
+    let _ = std::fs::remove_file(path);
+}

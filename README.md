@@ -6,15 +6,18 @@
 
 [![Latest release](https://img.shields.io/github/v/release/nagasab221/PaperView-Desktop?label=download&color=8a5a2b)](https://github.com/nagasab221/PaperView-Desktop/releases/latest)
 [![Linux](https://img.shields.io/badge/Linux-x86__64-555)](#install)
+[![Windows](https://img.shields.io/badge/Windows-x64-555)](#windows)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-555)](LICENSE)
 
 ![PaperView's library: textbooks on a shelf, each showing the page you're on](docs/screenshots/library.png)
 
 </div>
 
-PaperView keeps everything you're reading on one shelf, opens each file right where you left off, and gets out of the way while you read. It's the desktop companion to the [PaperView Android app](https://github.com/nagasab221/Paperview): same look, same cloud. It runs on **Linux** today; a Windows version is on the way.
+PaperView keeps everything you're reading on one shelf, opens each file right where you left off, and gets out of the way while you read. It's the desktop companion to the [PaperView Android app](https://github.com/nagasab221/Paperview): same look, same cloud. It runs on **Linux** and **Windows**.
 
 ## Install
+
+### Linux
 
 Paste this into a terminal (no root or password needed):
 
@@ -44,6 +47,34 @@ scripts/install-linux.sh
 ```
 
 **Printing** uses CUPS, the standard Linux printing system. If PaperView says it's missing, install it (Arch: `sudo pacman -S cups && sudo systemctl enable --now cups`; Ubuntu/Debian: `sudo apt install cups`) and add your printer in your system settings.
+
+</details>
+
+### Windows
+
+Get `PaperView-windows-x64.zip` from the [latest release](https://github.com/nagasab221/PaperView-Desktop/releases/latest), unzip it and double-click **install.cmd** (no admin rights needed). Then open **PaperView** from the Start menu. Run a newer download's `install.cmd` to update; your library and settings are kept.
+
+<details>
+<summary>Other ways to run it, and how to remove it</summary>
+
+**Without installing:** run `paperview.exe` straight from the unzipped folder (keep it next to `pdfium.dll`).
+
+**Default app:** Settings → System → **Make default** registers PaperView for PDFs, EPUB, Kindle (MOBI/AZW), FB2 and comic (CBZ) files and opens its page in Windows' Default apps, where you pick it.
+
+**Remove:** double-click `uninstall.cmd` in `%LOCALAPPDATA%\Programs\PaperView`. Your library and settings stay in `%APPDATA%\PaperView` (covers and cloud downloads in `%LOCALAPPDATA%\PaperView`); delete those folders too to forget everything.
+
+**Works on** 64-bit Windows 10 and 11.
+
+**Build from source** (needs [Rust](https://rustup.rs) and Git for Windows; run in Git Bash):
+
+```sh
+git clone https://github.com/nagasab221/PaperView-Desktop.git
+cd PaperView-Desktop
+scripts/fetch-pdfium.sh
+py scripts/package.py      # builds dist/PaperView-windows-x64.zip
+```
+
+**Printing** uses the Windows print dialog, then shows a preview of the pages on your printer's paper before it prints.
 
 </details>
 

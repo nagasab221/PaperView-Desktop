@@ -41,6 +41,22 @@ impl ViewerApp {
         }
         self.immersive = on;
         self.immersive_stir = Some(Instant::now());
+        // Windows: a maximized window that goes full screen stays at the
+        // work-area size (the taskbar shows). Un-maximize first, and put it
+        // back on the way out.
+        if cfg!(windows) {
+            if on {
+                self.immersive_was_max = ctx.input(|i| i.viewport().maximized == Some(true));
+                if self.immersive_was_max {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            if !on && std::mem::take(&mut self.immersive_was_max) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+            return;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
@@ -1183,6 +1199,18 @@ fn tab_item(
     (clicked, closed, card, resp)
 }
 
+/// The id under which [`restoring_by_hand`] leaves its note.
+pub(super) const RESTORE_BY_HAND: &str = "pv-restore-by-hand";
+
+/// Notes that the window is leaving maximized through our own button or a
+/// title-bar double-click (not a title-bar drag), so the restored window may
+/// be centred (`ViewerApp::fix_restored_size`).
+fn restoring_by_hand(ctx: &egui::Context, maximized: bool) {
+    if maximized {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(RESTORE_BY_HAND), true));
+    }
+}
+
 /// Makes `rect` move the window when dragged and maximise it on a
 /// double-click. Register it before the widgets on top of it, so they win.
 fn drag_region(ui: &mut egui::Ui, rect: egui::Rect, maximized: bool) {
@@ -1192,6 +1220,7 @@ fn drag_region(ui: &mut egui::Ui, rect: egui::Rect, maximized: bool) {
         Sense::click_and_drag(),
     );
     if drag.double_clicked() {
+        restoring_by_hand(ui.ctx(), maximized);
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     } else if drag.drag_started_by(egui::PointerButton::Primary) {
@@ -1227,6 +1256,9 @@ fn window_buttons(ui: &mut egui::Ui, p: &theme::Palette, bar: egui::Rect, maximi
         let behind = fill.lerp_to_gamma(p.hover(), t);
         paint_win_glyph(ui.painter(), rect.center(), which, maximized, ink, behind);
         if resp.clicked() {
+            if which == WinBtn::Maximize {
+                restoring_by_hand(ui.ctx(), maximized);
+            }
             ui.ctx().send_viewport_cmd(match which {
                 WinBtn::Close => egui::ViewportCommand::Close,
                 WinBtn::Maximize => egui::ViewportCommand::Maximized(!maximized),

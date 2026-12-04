@@ -380,3 +380,66 @@ on the Cloud tab uploads instead of joining the Library.
 
 **Android:** `docs/ANDROID_CLOUD_PORT.md` lists what the phone app needs to match.
 
+## Windows port (v0.6, `windows` branch)
+
+The Linux code base builds unchanged on Windows; the port fills in what was
+Linux-only. Built here with the GNU toolchain (`docs/windows-gnu-cargo-config.toml`
+as `.cargo/config.toml`); the release workflow builds with MSVC.
+
+- **PDFium:** `scripts/fetch-pdfium.sh` runs in Git Bash too: `pdfium-win-x64.tgz`
+  at the same pinned tag, copied (no symlinks) into `vendor/pdfium`, `target/{debug,release,perf}`
+  and the repo root (`cargo test` loads it from the working directory).
+- **Exe icon:** `build.rs` uses `rc.exe` (found under Windows Kits when not on PATH) for
+  MSVC and GNU `windres` for GNU; no build dependencies.
+- **Tabs between windows:** `app/handoff.rs` speaks the same `OFFER <page> <path>` /
+  `YES|NO` protocol over loopback TCP. Each window writes `<pid>.port` (`<port> <secret>`)
+  to `%LOCALAPPDATA%\PaperView\windows`; offers must start with the secret. The pointer
+  test asks Win32 (`WindowFromPoint` → `GetAncestor(GA_ROOT)` == our HWND), so z-order
+  counts. The offering window calls `AllowSetForegroundWindow(ASFW_ANY)` so the taker may
+  come to the front. Without Wayland drag and drop a tab dropped outside the bar is offered
+  on release; nobody taking it means a window of its own (`spawn_window`).
+- **Default app:** `assoc/windows.rs` registers `PaperView.Document` (PDF) and
+  `PaperView.Book` (`.epub .mobi .prc .azw .azw3 .fb2 .cbz`, the Linux MIME list) under
+  HKCU, plus Capabilities + `RegisteredApplications`, so "Make default" opens
+  `ms-settings:defaultapps?registeredAppUser=PaperView`. `is_default` reads the user's choice
+  (`UserChoiceLatest\ProgId` on 24H2+, else `UserChoice`) and checks the ProgID's command
+  runs this exe; Settings re-checks when the window regains focus.
+- **Full screen from maximized:** winit keeps a maximized window at work-area size, so
+  `set_immersive` un-maximizes first on Windows and maximizes again on the way out.
+- **`~` paths** (Folder accounts) fall back to `USERPROFILE`; SSH accounts use Windows'
+  built-in OpenSSH (`System32\OpenSSH\ssh.exe`).
+- **Keyring:** `keyring`'s v1 mode is Windows Credential Manager (round-trip checked).
+- **Packaging:** `py scripts/package.py` → `dist/PaperView-windows-x64.zip` (exe, pdfium.dll,
+  `install.cmd`/`.ps1`, `uninstall.cmd`/`.ps1`, README, licenses). The installer copies to
+  `%LOCALAPPDATA%\Programs\PaperView`, adds a Start-menu shortcut and runs `--register`.
+- **UI tests:** `PAPERVIEW_STATE=<file>` (debug builds) keeps eframe's settings in a
+  scratch file — Windows has no `XDG_DATA_HOME` for `%APPDATA%`; set `LOCALAPPDATA` to a
+  scratch folder too (covers, cloud cache, window registry). Tab tear-off can be scripted
+  (`press`/`move`/`release` across the bar edge); a second window must share `LOCALAPPDATA`.
+
+
+**Fixed while testing by hand on Windows** (shared code, so Linux gets them too):
+
+- *Selection lost its first characters* on a quick drag: `drag_started` fires a few
+  pixels into the drag, and the anchor used that position. It now anchors at
+  `pointer.press_origin()`. The head is also updated on the release frame (`drag_stopped`)
+  and in the same frame as `drag_started`, so a flick that moves and lets go between two
+  frames ends where the pointer stopped.
+- *A selection dragged to the end of a line dropped its last character* (usually the
+  final "."), depending on where in the line's height the pointer was: PDFium ranks the
+  nearest *tight* box, and a low "." loses to the letter before it. `pdf::walk_right` steps
+  right along the same line while the point is past the next character's left edge (only
+  characters that really sit further right, so RTL lines are untouched, and never onto
+  PDFium's generated `\r\n`). Test: `past_the_line_end_reaches_the_last_char` sweeps the
+  line height and fails without the fix.
+- *Restore down did nothing visible* after a session that ended maximized: eframe recreates
+  the window at the maximized size, which Windows then takes as the normal size.
+  `fix_restored_size` (Windows) resizes a window that leaves maximized at ≥90 % of the
+  monitor to 1100×800, centred when the restore came from our button or a title-bar
+  double-click (`chrome::RESTORE_BY_HAND` temp note), left in place after a title-bar drag.
+
+Checked by hand on Windows 11: Ctrl+C / Ctrl+A / right-click Copy (also with the Arabic
+keyboard layout active), selecting while turning the wheel across pages, drag-past-edge
+auto-scroll, search, Ctrl+W / Ctrl+Shift+T, rotated-page selection, Ctrl+P → system dialog →
+in-app preview → Microsoft Print to PDF (3 pages out), tab dragged from one window into
+another (taken, source window closed), the default-app status in Settings.

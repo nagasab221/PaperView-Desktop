@@ -89,6 +89,14 @@ fn main() -> eframe::Result<()> {
         window_builder: Some(Box::new(|vb| vb.with_visible(false))),
         ..Default::default()
     };
+    // Debug builds: PAPERVIEW_STATE=FILE keeps settings in a scratch file, so
+    // UI tests never touch the reader's own. (Linux tests point XDG_DATA_HOME
+    // elsewhere; Windows has no such variable for %APPDATA%.)
+    #[cfg(debug_assertions)]
+    let options = eframe::NativeOptions {
+        persistence_path: std::env::var_os("PAPERVIEW_STATE").map(Into::into),
+        ..options
+    };
 
     eframe::run_native(
         "PaperView",

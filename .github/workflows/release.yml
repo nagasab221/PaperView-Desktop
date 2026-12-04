@@ -1,5 +1,6 @@
 # Builds the Linux download on Ubuntu 22.04 (an older glibc, so the binary runs
-# on any distro from about 2022 on) and attaches it to the release.
+# on any distro from about 2022 on) and the Windows download (MSVC toolchain),
+# and attaches both to the release.
 name: Release
 
 on:
@@ -36,3 +37,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" dist/PaperView-linux-x86_64.tar.gz --clobber
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # build.rs finds the Windows SDK's rc.exe itself (exe icon).
+      - name: PDFium
+        run: scripts/fetch-pdfium.sh
+      - name: Test
+        run: cargo test --release --locked
+      - name: Package
+        run: python scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PaperView-windows-x64
+          path: dist/PaperView-windows-x64.zip
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/PaperView-windows-x64.zip --clobber
