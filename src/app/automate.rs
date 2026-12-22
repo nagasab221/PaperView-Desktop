@@ -6,6 +6,7 @@
 //! * `wait MS` — let the app run
 //! * `key [shift+|ctrl+]NAME down|up|tap` — e.g. `key Q down`, `key shift+Q tap`
 //! * `move X Y` · `click X Y` · `rclick X Y` · `press X Y` · `release X Y`
+//! * `mclick X Y` · `mpress X Y` · `mrelease X Y` — middle button
 //! * `drop PATH` — drop a file or folder onto the window
 //! * `type TEXT` — text input into the focused field
 //! * `scroll DY [MS]` — mouse wheel, logical points (negative scrolls down), then pause
@@ -191,12 +192,14 @@ impl ViewerApp {
                     raw.modifiers = mods;
                     break;
                 }
-                Some(op @ ("move" | "click" | "rclick" | "press" | "release")) => {
+                Some(op @ ("move" | "click" | "rclick" | "press" | "release" | "mclick" | "mpress" | "mrelease")) => {
                     let pos = Pos2::new(num(1), num(2));
                     s.pointer = pos;
                     raw.events.push(Event::PointerMoved(pos));
                     let button = if op == "rclick" {
                         PointerButton::Secondary
+                    } else if op.starts_with('m') && op != "move" {
+                        PointerButton::Middle
                     } else {
                         PointerButton::Primary
                     };
@@ -209,12 +212,12 @@ impl ViewerApp {
                         })
                     };
                     match op {
-                        "click" | "rclick" => {
+                        "click" | "rclick" | "mclick" => {
                             push(true);
                             push(false);
                         }
-                        "press" => push(true),
-                        "release" => push(false),
+                        "press" | "mpress" => push(true),
+                        "release" | "mrelease" => push(false),
                         _ => {}
                     }
                     if op != "move" {
@@ -260,7 +263,9 @@ impl ViewerApp {
                 }
                 Some("dump") => {
                     eprintln!(
-                        "automate: dump page={} zoom={:?} offset=({:.1},{:.1}) peeking={} away={} spot={:?} recents={} toast={:?}",
+                        "automate: dump cursor={:?} autoscroll={} page={} zoom={:?} offset=({:.1},{:.1}) peeking={} away={} spot={:?} recents={} toast={:?}",
+                        self.dbg_cursor,
+                        self.autoscroll.is_some(),
                         self.page_index + 1,
                         self.zoom,
                         self.last_offset.x,

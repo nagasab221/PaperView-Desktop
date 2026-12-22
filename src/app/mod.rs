@@ -427,6 +427,15 @@ pub struct ViewerApp {
     password_prompt: Option<(PathBuf, String, bool)>,
     /// Last link probe under the pointer: (position, page, target).
     last_link_probe: Option<(egui::Pos2, Option<LinkTarget>)>,
+    /// Last "is there text under the pointer?" probe, for the I-beam.
+    last_text_probe: Option<(egui::Pos2, bool)>,
+    /// Middle-click scrolling in progress.
+    autoscroll: Option<Autoscroll>,
+    /// The click that ended middle-click scrolling: the page view ignores
+    /// it until every button is up again.
+    autoscroll_swallow: bool,
+    /// Horizontal counterpart of `pending_scroll`.
+    pending_scroll_x: f32,
     /// Password the open document was unlocked with (for reopen/print).
     doc_password: Option<String>,
     /// Main window handle (Win32), for parenting the print dialog.
@@ -584,6 +593,9 @@ pub struct ViewerApp {
     announced_first_frame: bool,
     #[cfg(debug_assertions)]
     automation: Option<automate::Script>,
+    /// Cursor the last frame asked for (test driver only).
+    #[cfg(debug_assertions)]
+    dbg_cursor: egui::CursorIcon,
     /// Tracks whether we've shown the window yet (avoids startup flash).
     shown: bool,
     /// Frame counter used to defer Visible(true) until the second frame.
@@ -651,6 +663,10 @@ impl ViewerApp {
             last_at_top: false,
             password_prompt: None,
             last_link_probe: None,
+            last_text_probe: None,
+            autoscroll: None,
+            autoscroll_swallow: false,
+            pending_scroll_x: 0.0,
             doc_password: None,
             hwnd: 0,
             printing: false,
@@ -742,6 +758,8 @@ impl ViewerApp {
             announced_first_frame: false,
             #[cfg(debug_assertions)]
             automation: automate::Script::from_env(),
+            #[cfg(debug_assertions)]
+            dbg_cursor: egui::CursorIcon::Default,
             shown: false,
             frame_nr: 0,
             handoff: handoff::Handoff::start(&cc.egui_ctx),
@@ -1130,6 +1148,8 @@ impl ViewerApp {
         self.scroll_to = None;
         self.last_hit_test = None;
         self.last_link_probe = None;
+        self.last_text_probe = None;
+        self.autoscroll = None;
     }
 
     /// Parks the active tab's inline state back into its slot.
@@ -1184,6 +1204,8 @@ impl ViewerApp {
         self.selecting = false;
         self.last_hit_test = None;
         self.last_link_probe = None;
+        self.last_text_probe = None;
+        self.autoscroll = None;
         self.scroll_to = None;
         self.rotation = 0;
         self.active_tab = None;
@@ -2127,6 +2149,37 @@ impl ViewerApp {
         let resp = ui.interact(content, id, egui::Sense::click_and_drag());
         let pos = resp.interact_pointer_pos().or_else(|| resp.hover_pos());
 
+        // Middle click on the document starts middle-click scrolling (and
+        // the click that ends it does nothing else).
+        if self.autoscroll.is_none() && !self.selecting && !self.autoscroll_swallow {
+            // From the event itself: a quick click can press and release
+            // within one frame, which leaves no press origin behind.
+            let middle = ui.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Middle,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            });
+            let let_go = ui.input(|i| i.pointer.button_released(egui::PointerButton::Middle));
+            if let Some(origin) = middle.filter(|o| resp.hovered() && content.contains(*o)) {
+                self.autoscroll = Some(Autoscroll {
+                    origin,
+                    started: Instant::now(),
+                    held: !let_go,
+                    dragged: false,
+                });
+                ui.ctx().request_repaint();
+            }
+        }
+        if self.autoscroll.is_some() || self.autoscroll_swallow {
+            return;
+        }
+
         // Link probe under the pointer (throttled to pointer movement).
         let mut hovered_link: Option<LinkTarget> = None;
         if let Some(p) = pos {
@@ -2146,10 +2199,24 @@ impl ViewerApp {
             }
         }
         if resp.hovered() {
+            // The I-beam only over text (or while selecting); the arrow over
+            // margins, gaps and blank parts of a page.
+            let over_text = self.selecting
+                || match (pos, self.last_text_probe) {
+                    (Some(p), Some((prev, cached))) if (prev - p).length() < 2.0 => cached,
+                    (Some(p), _) => {
+                        let hit = self.hit_test(pages, p, true).is_some();
+                        self.last_text_probe = Some((p, hit));
+                        hit
+                    }
+                    (None, _) => false,
+                };
             let icon = if hovered_link.is_some() {
                 egui::CursorIcon::PointingHand
-            } else {
+            } else if over_text {
                 egui::CursorIcon::Text
+            } else {
+                egui::CursorIcon::Default
             };
             ui.output_mut(|o| o.cursor_icon = icon);
             if let Some(LinkTarget::Uri(uri)) = &hovered_link {
@@ -2936,9 +3003,13 @@ impl ViewerApp {
             }
             self.zoom_prev_effective = None;
             self.zoom_anchor = None;
-        } else if self.pending_scroll != 0.0 {
+        } else if self.pending_scroll != 0.0 || self.pending_scroll_x != 0.0 {
             let delta = std::mem::take(&mut self.pending_scroll);
+            let dx = std::mem::take(&mut self.pending_scroll_x);
             scroll = scroll.vertical_scroll_offset((self.last_offset.y + delta).max(0.0));
+            if dx != 0.0 {
+                scroll = scroll.horizontal_scroll_offset((self.last_offset.x + dx).max(0.0));
+            }
             self.zoom_prev_effective = None;
         } else if let Some(prev) = self.zoom_prev_effective.take() {
             let factor = self.effective_zoom / prev.max(1e-6);
@@ -2988,6 +3059,92 @@ impl ViewerApp {
         }
     }
 
+    /// Middle-click scrolling, once a frame: the page scrolls toward the
+    /// pointer, faster the further it is from where the middle click was.
+    /// Ends on any click, the wheel or Esc; a middle button held and moved
+    /// (or held a while) ends it on release instead.
+    fn middle_autoscroll(&mut self, ctx: &egui::Context) {
+        if self.autoscroll_swallow {
+            let busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            if !busy {
+                self.autoscroll_swallow = false;
+            }
+        }
+        let Some(mut a) = self.autoscroll.take() else {
+            return;
+        };
+        let (pointer, pressed, middle_released, wheel, escape, dt) = ctx.input_mut(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.any_pressed(),
+                i.pointer.button_released(egui::PointerButton::Middle),
+                i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                i.stable_dt.min(0.05),
+            )
+        });
+        if pressed || wheel || escape {
+            self.autoscroll_swallow = pressed;
+            return;
+        }
+        const DEAD: f32 = 12.0;
+        let d = pointer.map(|p| p - a.origin).unwrap_or_default();
+        if d.length() > DEAD {
+            a.dragged = true;
+        }
+        if a.held && middle_released {
+            if a.dragged || a.started.elapsed() > Duration::from_millis(400) {
+                return; // hold-and-drag: let go = stop
+            }
+            a.held = false; // a plain middle click: keep going until a click
+        }
+        // Points per second: slow near the anchor, quick far from it.
+        let speed = |v: f32| {
+            let past = (v.abs() - DEAD).max(0.0);
+            v.signum() * (past * 5.0 + past * past * 0.02).min(6000.0)
+        };
+        let (vx, vy) = (speed(d.x), speed(d.y));
+        self.pending_scroll += vy * dt;
+        self.pending_scroll_x += vx * dt;
+
+        use egui::CursorIcon as C;
+        let icon = match (vx.abs() > 0.0, vy.abs() > 0.0, vx > 0.0, vy > 0.0) {
+            (false, false, _, _) => C::AllScroll,
+            (false, true, _, true) => C::ResizeSouth,
+            (false, true, _, false) => C::ResizeNorth,
+            (true, false, true, _) => C::ResizeEast,
+            (true, false, false, _) => C::ResizeWest,
+            (true, true, true, true) => C::ResizeSouthEast,
+            (true, true, false, true) => C::ResizeSouthWest,
+            (true, true, true, false) => C::ResizeNorthEast,
+            (true, true, false, false) => C::ResizeNorthWest,
+        };
+        ctx.set_cursor_icon(icon);
+
+        // The anchor: a small disc with up/down notches where it started.
+        let pal = theme::palette(self.skin, self.theme.is_dark(ctx));
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("middle-autoscroll"),
+        ));
+        let c = a.origin;
+        painter.circle(c, 13.0, pal.surface, egui::Stroke::new(1.0, pal.hairline));
+        let ink = pal.ink;
+        for s in [-1.0f32, 1.0] {
+            let tip = c + egui::vec2(0.0, 8.0 * s);
+            let base = c + egui::vec2(0.0, 3.0 * s);
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, base + egui::vec2(-4.0, 0.0), base + egui::vec2(4.0, 0.0)],
+                ink,
+                egui::Stroke::NONE,
+            ));
+        }
+        painter.circle_filled(c, 1.5, ink);
+
+        self.autoscroll = Some(a);
+        ctx.request_repaint();
+    }
+
     fn continuous_view(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -2998,6 +3155,7 @@ impl ViewerApp {
             .collect();
         let layout = view::layout_pages(&sizes_disp, zoom, avail.x);
         self.selection_autoscroll(&ctx);
+        self.middle_autoscroll(&ctx);
         if let Some((was, spot)) = self.resize_anchor {
             if (was - avail).length() > 0.5 && self.scroll_to.is_none() {
                 self.scroll_to = Some(spot);
@@ -3096,6 +3254,7 @@ impl ViewerApp {
             .clamp(0, self.page_count().saturating_sub(1).max(0));
         let size_pt = self.display_size(page);
         let layout = view::layout_single(size_pt, zoom, avail);
+        self.middle_autoscroll(&ctx);
         let scroll = self
             .scrolled(&layout, avail, false)
             .scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR);
@@ -3575,6 +3734,10 @@ impl eframe::App for ViewerApp {
         }
         self.overlays(&ctx);
         #[cfg(debug_assertions)]
+        if self.automation.is_some() {
+            self.dbg_cursor = ctx.output(|o| o.cursor_icon);
+        }
+        #[cfg(debug_assertions)]
         if let Some(a) = &mut self.automation {
             a.record_work(frame_started.elapsed().as_secs_f32());
             // The previous frame's whole CPU time: our code plus tessellation
@@ -3785,4 +3948,17 @@ mod tests {
         assert!(decode_recents("123\t").is_empty());
         assert_eq!(decode_recents("123\tC:\\ok.pdf").len(), 1);
     }
+}
+
+/// Middle-click scrolling state.
+#[derive(Clone, Copy)]
+struct Autoscroll {
+    /// Where the middle click was: the pointer's distance from here sets
+    /// the speed.
+    origin: egui::Pos2,
+    started: Instant,
+    /// The middle button is still down from the click that started it.
+    held: bool,
+    /// The pointer has left the dead zone at some point.
+    dragged: bool,
 }
